@@ -1,7 +1,7 @@
 import argparse
 import json
 import os
-import re
+import shlex
 import subprocess
 import sys
 
@@ -113,39 +113,44 @@ def parse_compile_commands(make_stdout: str,
     Returns:
         Compile commands as a list of dictionaries
     """
-    MAX_EXTENSION_LEN = max([len(ext) for ext in extensions])
-
     compile_db = []
+    suffixes = tuple(extensions)
 
     for line in make_stdout.splitlines():
-            
-        if compiler is None:
-            compiler = detect_compiler(line)
+        if not line.strip():
+            continue
 
-        if compiler is None or compiler not in line:
+        try:
+            tokens = split_command(line)
+        except ValueError:
+            # Make can also print diagnostics containing unmatched quotes.
+            continue
+
+        if compiler is None:
+            compiler = detect_compiler(tokens)
+        if compiler is None or not any(compiler in token for token in tokens):
             continue
 
         file_absolute = None
-        file_relative = None
-        tokens = line.split(' ')
-
-        for token in tokens:
-            if any(end in token[-MAX_EXTENSION_LEN:] for end in extensions):
-                file = token.strip('\" ')
-                file_relative = file
-                file_absolute = os.path.abspath(file)
-                break
+        include_next = False
+        for i, token in enumerate(tokens):
+            if include_next:
+                tokens[i] = os.path.abspath(token)
+                include_next = False
+            elif token == '-I':
+                include_next = True
+            elif token.startswith('-I'):
+                tokens[i] = '-I' + os.path.abspath(token[2:])
+            elif file_absolute is None and not token.startswith('-') and token.endswith(suffixes):
+                file_absolute = os.path.abspath(token)
+                tokens[i] = file_absolute
 
         if file_absolute is None:
             continue
-        
-        command = ' '.join(tokens)
-        command = replace_relative_paths(command)
-        command = command.replace(file_relative, file_absolute)
 
         db_entry = {
             "directory": os.path.dirname(file_absolute),
-            "command": command,
+            "command": join_command(tokens),
             "file": os.path.basename(file_absolute)
         }
         
@@ -157,45 +162,43 @@ def parse_compile_commands(make_stdout: str,
 
     return compile_db
 
-def replace_relative_paths(command: str) -> str:
-    """Replaces any relative paths with absolute paths
 
-    Currently only checks for include paths starting with -I
+def split_command(command: str) -> list[str]:
+    """Keep quoted paths together, including the path in -I"include dir"."""
+    if os.name != 'nt':
+        return shlex.split(command)
 
-    Args:
-        command:    Compiler command from `make` output
+    # Use Windows quoting rules for backslashes in paths and escaped quotes
+    # in compiler definitions. shlex would interpret both as shell escapes.
+    import ctypes
+    split = ctypes.windll.shell32.CommandLineToArgvW
+    split.argtypes = [ctypes.c_wchar_p, ctypes.POINTER(ctypes.c_int)]
+    split.restype = ctypes.POINTER(ctypes.c_wchar_p)
+    count = ctypes.c_int()
+    argv = split(command.lstrip(), ctypes.byref(count))
+    if not argv:
+        raise ctypes.WinError()
+    try:
+        return argv[:count.value]
+    finally:
+        ctypes.windll.kernel32.LocalFree(argv)
 
-    Returns:
-        Command with relative paths replaced
-    """
 
-    # replace relative include paths
-    matches = re.findall(r'-I([^\s]+)', command) # capture does not include -I
+def join_command(tokens: list[str]) -> str:
+    """Quote each argument using the command line syntax of the host."""
+    if os.name == 'nt':
+        return subprocess.list2cmdline(tokens)
+    return shlex.join(tokens)
 
-    for m in matches:
-        # space in replacement ensures that include paths which are a subset of
-        # another include path are not replaced in that path
-        relative_path = m
-        absolute_path = os.path.abspath(relative_path)
-        command = command.replace(m + ' ', absolute_path + ' ')
 
-    # replace relative file paths
-    matches = re.findall(r'(\.\.\/)+([a-zA-z0-9\/]*)(\.)([a-zA-z0-9]+)', command)
-    
-    for m in matches:
-        relative_path = ''.join(m)
-        absolute_path = os.path.abspath(relative_path)
-
-    return command
-
-def detect_compiler(line: str) -> str | None:
+def detect_compiler(tokens: list[str]) -> str | None:
     """Tries to detect the name of a compiler in a line of text
 
     Currently checks for:
         gcc, g++, clang, clang++, cc
 
     Args:
-        line:   Line of text (from make stdout)
+        tokens:   Arguments from one line of make output
 
     Returns:
         Name of compiler, or None if no matches
@@ -205,7 +208,7 @@ def detect_compiler(line: str) -> str | None:
         'gcc', 'g++', 'clang', 'clang++', 'cc',
     ]
 
-    for token in line.split(' '):
+    for token in tokens:
         for compiler in COMPILERS:
             if token[-len(compiler):] == compiler:
                 print(f'Detected compiler: {token}')
